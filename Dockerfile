@@ -1,6 +1,6 @@
 # Manifests are copied before sources so dependency layers stay cached
 # until a package.json or the lockfile changes.
-FROM node:24-alpine AS base
+FROM node:25-alpine AS base
 WORKDIR /app
 RUN npm install --global pnpm@9.15.9
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
@@ -17,7 +17,7 @@ RUN pnpm build
 FROM base AS prod-deps
 RUN pnpm install --prod --frozen-lockfile
 
-FROM node:24-alpine AS runtime
+FROM node:25-alpine AS runtime
 LABEL org.opencontainers.image.source="https://github.com/S4lmon-SH/TabCloud" \
       org.opencontainers.image.description="TabCloud browser edge video processing server" \
       org.opencontainers.image.licenses="MIT"
