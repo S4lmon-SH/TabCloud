@@ -32,7 +32,7 @@ jobs:
         run: |
           docker run -d --name s3 -p 8333:8333 --entrypoint /bin/sh chrislusf/seaweedfs:4.57 -c \
             "printf '{\"identities\":[{\"name\":\"ci\",\"credentials\":[{\"accessKey\":\"ci\",\"secretKey\":\"ci-secret\"}],\"actions\":[\"Admin\",\"Read\",\"Write\",\"List\",\"Tagging\"]}]}' > /tmp/s3.json && exec weed server -dir=/data -ip.bind=0.0.0.0 -volume.max=0 -s3 -s3.port=8333 -s3.config=/tmp/s3.json"
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 9.15.9
       - uses: actions/setup-node@v4
@@ -62,7 +62,7 @@ jobs:
     needs: verify
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 9.15.9
       - uses: actions/setup-node@v4
@@ -153,7 +153,7 @@ jobs:
       - name: Deploy the rendering server (Render deploy hook)
         if: env.RENDER_DEPLOY_HOOK_URL != ''
         run: curl -fsS -X POST "$RENDER_DEPLOY_HOOK_URL" > /dev/null
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         if: env.VERCEL_TOKEN != ''
         with:
           version: 9.15.9
