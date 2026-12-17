@@ -1,8 +1,17 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react';
 import { VIDEO_LIMITS, VIDEO_INPUT_EXTENSIONS, DEFAULT_VIDEO_PROCESSING, DEFAULT_VIDEO_OUTPUT, resolveVideoOutput, videoOutputSettingsSchema, videoProcessingSettingsSchema, type VideoAssignment, type VideoJoinResult, type VideoRoomCreated, type VideoProcessingSettings, type VideoOutputSettings, type VideoSnapshot, type VideoTaskResult } from '@tabcloud/shared';
 import type { VideoWorkerRequest, VideoWorkerResponse } from './video.worker';
-import { ApiConfigurationError, ApiReadinessError, apiUrl, waitForApiReady } from './api-origin';
+import { ApiConfigurationError, ApiReadinessError, apiUrl, waitForApiReady, websocketUrl } from './api-origin';
+
+/** Polling is the fallback; with a live change feed the client only needs a slow safety poll. */
+const POLL_MS = 900;
+const POLL_WITH_EVENTS_MS = 4000;
+const EVENTS_PING_MS = 10_000;
+/** Change notifications refresh the room at most this often, leaving the request budget to frame work. */
+const EVENT_REFRESH_MIN_MS = 500;
 import { ResourceControls } from './ResourceControls';
+import { InviteQr } from './InviteQr';
+import { UNKNOWN_DEVICE_COLOR, contributionShares, deviceColorMap, framesPerSecond } from './device-colors';
 import { detectDeviceResources, normalizeResourceLimits, type ResourceLimits } from './resource-budget';
 
 import { planVideoResources, type VideoRenderStats } from './video-renderer';
@@ -93,6 +102,7 @@ function Studio({ roomId, inviteToken }: { roomId: string; inviteToken: string }
   const [error, setError] = useState('');
   const [actionPending, setActionPending] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [showQr, setShowQr] = useState(false);
   const [showInvite, setShowInvite] = useState(false);
   const [selectedFrame, setSelectedFrame] = useState<number | null>(null);
   const [previewUrl, setPreviewUrl] = useState('');
@@ -161,7 +171,48 @@ function Studio({ roomId, inviteToken }: { roomId: string; inviteToken: string }
     let lastProgressAt = 0;
     let needsConsentReset = Boolean(token);
     let pageHidden = false;
+    let events: WebSocket | null = null;
+    let eventsReady = false;
+    let eventsDelay = 1000;
+    let eventsRetry: ReturnType<typeof setTimeout> | undefined;
+    let eventsPing: ReturnType<typeof setInterval> | undefined;
+    let changedWhilePolling = false;
+    let lastTickAt = 0;
+    let taskRetry: ReturnType<typeof setTimeout> | undefined;
     tokenRef.current = token;
+
+    /** The server pushes "changed" when the room changes; the client then refreshes at once. */
+    function connectEvents() {
+      if (disposed || pageHidden || fatal || events || !token || typeof WebSocket === 'undefined') return;
+      let socket: WebSocket;
+      try { socket = new WebSocket(websocketUrl(`${endpoint}/events`)); } catch { return; }
+      events = socket;
+      const authToken = token;
+      socket.onopen = () => socket.send(JSON.stringify({ type: 'auth', token: authToken }));
+      socket.onmessage = (event) => {
+        if (event.data === '{"type":"ready"}') {
+          eventsReady = true; eventsDelay = 1000;
+          clearInterval(eventsPing);
+          eventsPing = setInterval(() => { if (socket.readyState === WebSocket.OPEN) socket.send('{"type":"ping"}'); }, EVENTS_PING_MS);
+        } else if (event.data === '{"type":"changed"}' && !disposed && !pageHidden) {
+          if (polling) changedWhilePolling = true;
+          else { clearTimeout(timer); timer = setTimeout(() => void tick(), Math.max(0, EVENT_REFRESH_MIN_MS - (performance.now() - lastTickAt))); }
+        }
+      };
+      socket.onclose = () => {
+        if (events !== socket) return;
+        events = null; eventsReady = false; clearInterval(eventsPing);
+        if (disposed || pageHidden || fatal) return;
+        clearTimeout(eventsRetry);
+        eventsRetry = setTimeout(connectEvents, eventsDelay);
+        eventsDelay = Math.min(30_000, eventsDelay * 2);
+      };
+    }
+    function closeEvents() {
+      clearTimeout(eventsRetry); clearInterval(eventsPing);
+      const socket = events; events = null; eventsReady = false;
+      socket?.close();
+    }
 
     async function api<T>(suffix: string, body?: unknown, method = body === undefined ? 'GET' : 'POST'): Promise<T> {
       return readResponse<T>(await fetch(apiUrl(`${endpoint}${suffix}`), { method, headers: { Authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(10_000) }));
@@ -189,6 +240,11 @@ function Studio({ roomId, inviteToken }: { roomId: string; inviteToken: string }
     }
     function disconnected(err: unknown) {
       if (disposed || pageHidden) return;
+      // Too many requests is a back-off signal, not a lost connection: keep the worker and consent.
+      if (err instanceof RequestError && err.status === 429) {
+        clearTimeout(taskRetry); taskRetry = setTimeout(() => void requestTask(), 1000);
+        return;
+      }
       destroyWorker(); setConnection('error');
       needsConsentReset = Boolean(token);
       setError(err instanceof RequestError || err instanceof ApiConfigurationError || err instanceof ApiReadinessError ? err.message : fatal ? '방에 연결하지 못했어요. 잠시 후 새로고침해 주세요.' : '연결이 끊겼어요. 다시 연결되면 연산 참여를 눌러 주세요.');
@@ -236,6 +292,10 @@ function Studio({ roomId, inviteToken }: { roomId: string; inviteToken: string }
         if (err instanceof RequestError && err.code === 'CONSENT_REQUIRED') {
           destroyWorker();
           try { apply(await api<VideoSnapshot>('/state')); } catch (refreshError) { disconnected(refreshError); }
+        } else if (err instanceof RequestError && err.status === 429) {
+          // The server hands the same lease back on the next /task, so drop it locally and ask again shortly.
+          lease = null; sourceAbort = null; setActiveFrame(null); setActiveRows(0);
+          disconnected(err);
         } else disconnected(err);
       }
       finally { if (current === generation) requesting = false; }
@@ -381,20 +441,29 @@ function Studio({ roomId, inviteToken }: { roomId: string; inviteToken: string }
     }
     async function tick() {
       if (disposed || pageHidden || polling || fatal) return;
-      polling = true;
+      polling = true; lastTickAt = performance.now();
       try {
         if (!token) { await join(); needsConsentReset = false; }
         else if (needsConsentReset) { apply(await api<VideoSnapshot>('/consent', { enabled: false })); needsConsentReset = false; }
         else apply(await api<VideoSnapshot>('/state'));
         if (!disposed) void requestTask();
       } catch (err) { disconnected(err); }
-      finally { polling = false; if (!disposed && !fatal) timer = setTimeout(() => void tick(), 900); }
+      finally {
+        polling = false;
+        if (!disposed && !fatal) {
+          if (!events) connectEvents();
+          const delay = changedWhilePolling ? EVENT_REFRESH_MIN_MS : eventsReady ? POLL_WITH_EVENTS_MS : POLL_MS;
+          changedWhilePolling = false;
+          clearTimeout(timer); timer = setTimeout(() => void tick(), delay);
+        }
+      }
     }
     async function initialize() {
       await tick();
     }
     function leave() {
       pageHidden = true;
+      closeEvents(); clearTimeout(taskRetry);
       joinAbort?.abort();
       sourceGeneration += 1; sourceUpload?.abort(); sourceUpload = null;
       destroyWorker();
@@ -553,6 +622,16 @@ function Studio({ roomId, inviteToken }: { roomId: string; inviteToken: string }
   const timelineEnd = Math.min(frames, Math.max(120, job?.windowEnd ?? 0, completed));
   const timelineStart = Math.max(0, timelineEnd - 120);
   const self = room?.participants.find((participant) => participant.id === room.selfId);
+  const deviceColors = deviceColorMap(room?.participants.map((participant) => participant.id) ?? []);
+  const frameOwners = job?.frameOwners ?? {};
+  const activeOwners = new Map(room?.participants.filter((participant) => participant.activeFrame !== null).map((participant) => [participant.activeFrame!, participant.id]) ?? []);
+  const frameColor = (index: number) => {
+    const owner = frameOwners[String(index)] ?? (isFrameComplete(index) ? undefined : activeOwners.get(index));
+    return owner ? deviceColors.get(owner) ?? UNKNOWN_DEVICE_COLOR : isFrameComplete(index) ? UNKNOWN_DEVICE_COLOR : undefined;
+  };
+  const shares = contributionShares(room?.participants ?? [], deviceColors);
+  const throughput = framesPerSecond(completed, elapsed);
+  const legendDevices = room?.participants.filter((participant) => participant.completedFrames > 0 || participant.activeFrame !== null) ?? [];
   const filterFields: { key: keyof VideoProcessingSettings; label: string; min: number; max: number }[] = [
     { key: 'denoise', label: '노이즈 제거', min: 0, max: 100 },
     { key: 'sharpen', label: '선명도', min: 0, max: 100 },
@@ -562,7 +641,8 @@ function Studio({ roomId, inviteToken }: { roomId: string; inviteToken: string }
   ];
 
   return <div className="an-app vd-app"><header className="an-header"><Brand /><span className={`an-connection ${connection}`} data-testid="connection-status">{connection === 'online' ? '연결됨' : connection === 'error' ? '연결 확인 중' : '연결 중'}</span></header>
-    <main className="an-studio"><div className="an-page-heading"><div><span className="an-room-label">영상 작업실<span className="an-role">{host ? '호스트' : '참여자'}</span></span><h1>영상은 선명하게, 작업은 함께.</h1></div><button className="an-button neutral small" onClick={() => void copyInvite()} aria-label="초대 링크 복사"><Icon type="copy" />{copied ? '복사했어요' : '초대 링크 복사'}</button></div>
+    <main className="an-studio"><div className="an-page-heading"><div><span className="an-room-label">영상 작업실<span className="an-role">{host ? '호스트' : '참여자'}</span></span><h1>영상은 선명하게, 작업은 함께.</h1></div><div className="vd-invite-actions"><button className="an-button secondary small" onClick={() => setShowQr(true)} disabled={!inviteLink} data-testid="show-invite-qr">QR로 초대</button><button className="an-button neutral small" onClick={() => void copyInvite()} aria-label="초대 링크 복사"><Icon type="copy" />{copied ? '복사했어요' : '초대 링크 복사'}</button></div></div>
+      {showQr && inviteLink && <InviteQr link={inviteLink} devices={connectedParticipants.length} onClose={() => setShowQr(false)} />}
       <input ref={inviteRef} className={showInvite ? 'an-input an-invite-fallback' : 'an-sr-only'} aria-label="초대 링크" data-testid="invite-link" value={inviteLink} readOnly tabIndex={showInvite ? 0 : -1} />
       {error && <div className="an-notice error" role="alert">{error}</div>}
       <div className="an-studio-grid"><div className="an-main-column">
@@ -582,7 +662,20 @@ function Studio({ roomId, inviteToken }: { roomId: string; inviteToken: string }
           {videoError && <div className="an-job-error"><div className="an-notice error" role="alert">{videoError} <button className="an-button small neutral" onClick={() => setVideoRetry((value) => value + 1)}>다시 가져오기</button></div></div>}
           {state === 'completed' && <div className="an-result-actions">{videoUrl ? <a className="an-button secondary" href={videoUrl} download={`tabcloud-${roomId}.mp4`} role="button"><Icon type="download" />영상 다운로드</a> : <button className="an-button secondary" disabled>영상 다운로드</button>}</div>}
         </section>
-        {frames > 0 && <section className="an-card"><div className="an-section-head"><h2>프레임 타임라인</h2><span className="an-timeline-count">{timelineStart + 1}–{timelineEnd} / {frames.toLocaleString()}</span></div><div className="an-frame-grid" data-testid="frame-grid">{Array.from({ length: Math.max(0, timelineEnd - timelineStart) }, (_, offset) => { const index = timelineStart + offset; return <button key={index} className={`an-frame ${isFrameComplete(index) ? 'completed' : assignedSet.has(index) ? 'assigned' : ''} ${selectedFrame === index ? 'selected' : ''}`} disabled={!isFrameComplete(index) || Boolean(videoUrl)} aria-label={`프레임 ${index + 1}: ${isFrameComplete(index) ? '완료' : assignedSet.has(index) ? '계산 중' : '대기'}`} onClick={() => { setSelectedFrame(index); setView('processed'); }} />; })}</div></section>}
+        {frames > 0 && <section className="an-card"><div className="an-section-head"><h2>프레임 타임라인</h2><span className="an-timeline-count">{timelineStart + 1}–{timelineEnd} / {frames.toLocaleString()}</span></div><div className="an-frame-grid" data-testid="frame-grid">{Array.from({ length: Math.max(0, timelineEnd - timelineStart) }, (_, offset) => { const index = timelineStart + offset; const color = frameColor(index); return <button key={index} className={`an-frame ${isFrameComplete(index) ? 'completed' : assignedSet.has(index) ? 'assigned' : ''} ${selectedFrame === index ? 'selected' : ''}`} style={color ? ({ '--device-color': color } as CSSProperties) : undefined} data-owner={frameOwners[String(index)] ?? activeOwners.get(index) ?? ''} disabled={!isFrameComplete(index) || Boolean(videoUrl)} aria-label={`프레임 ${index + 1}: ${isFrameComplete(index) ? '완료' : assignedSet.has(index) ? '계산 중' : '대기'}`} onClick={() => { setSelectedFrame(index); setView('processed'); }} />; })}</div>
+          {legendDevices.length > 0 && <ul className="vd-device-legend" aria-label="기기별 색상">{legendDevices.map((participant) => <li key={participant.id}><i style={{ background: deviceColors.get(participant.id) }} />{participant.name}</li>)}<li className="vd-legend-pending"><i />계산 중(깜빡임)</li></ul>}</section>}
+        {job && <section className="an-card an-card-pad vd-distribution" data-testid="distribution-card"><div className="an-section-head vd-distribution-head"><h2>분산 처리 현황</h2><span className="vd-live-dot" data-active={busy ? 'true' : 'false'}>{busy ? 'LIVE' : '완료 기록'}</span></div>
+          <dl className="vd-distribution-stats">
+            <div><dt>처리 속도</dt><dd data-testid="throughput">{throughput === null ? '–' : throughput.toFixed(1)}<small>fps</small></dd></div>
+            <div><dt>참여 기기</dt><dd>{shares.length}<small>대 기여</small></dd></div>
+            <div><dt>GPU 사용 프레임</dt><dd>{(room?.participants.reduce((count, participant) => count + participant.gpuFrames, 0) ?? 0).toLocaleString()}<small> / {completed.toLocaleString()}</small></dd></div>
+            <div><dt>장애 재배정</dt><dd>{job.retries}<small>회</small></dd></div>
+          </dl>
+          {shares.length > 0 ? <><div className="vd-share-bar" role="img" aria-label={shares.map((share) => `${share.name} ${share.percent.toFixed(0)}%`).join(', ')}>{shares.map((share) => <span key={share.id} style={{ width: `${share.percent}%`, background: share.color }} title={`${share.name} ${share.frames}프레임`} />)}</div>
+            <ul className="vd-share-list">{shares.map((share) => <li key={share.id} data-testid="share-row"><i style={{ background: share.color }} /><strong>{share.name}</strong><span>{share.gpuFrames > 0 && share.cpuFrames > 0 ? 'GPU+CPU' : share.gpuFrames > 0 ? 'GPU' : 'CPU'}</span><b>{share.percent.toFixed(0)}%</b><small>{share.frames.toLocaleString()}프레임</small></li>)}</ul></>
+            : <p className="an-subtle-note">기기가 연산 참여를 누르면 기여도가 여기에 쌓여요.</p>}
+          <p className="an-subtle-note vd-distribution-note">빠른 기기가 다음 프레임을 먼저 가져가요(Pull 방식). 기기가 끊기면 그 프레임만 다른 기기에 다시 맡겨요.</p>
+        </section>}
       </div><aside className="an-sidebar">
         <section className="an-card an-card-pad"><h2>출력 설정</h2><div className="vd-output-fields">
           <label><span>해상도</span><select className="an-input" aria-label="출력 해상도" value={output.resolution} disabled={!editable} onChange={(event) => changeOutput({ ...output, resolution: event.target.value as VideoOutputSettings['resolution'] })}><option value="1080p">1080p · Full HD</option><option value="720p">720p · HD</option></select></label>
@@ -602,14 +695,15 @@ function Studio({ roomId, inviteToken }: { roomId: string; inviteToken: string }
           {consented && <p className="an-active-work" data-testid="worker-state">{activeFrame === null ? '다음 프레임을 기다리고 있어요.' : `${activeFrame + 1}번 프레임 처리 중 · ${Math.floor(activeRows / (job?.height ?? 1) * 100)}%`}</p>}
           <p className="an-subtle-note vd-consent-note">참여하면 선택한 한도로 연산해요. 발열·배터리 소모가 생길 수 있어요.</p><button className={`an-button full ${consented ? 'neutral' : 'secondary'}`} onClick={() => void perform(() => actionsRef.current.consent(!consented))} disabled={actionPending || resourceApplying || uploading || preparing || connection !== 'online' || (!consented && (!resourcePlan.canRender || Boolean(job && job.status !== 'rendering')))}><Icon type={consented ? 'stop' : 'play'} />{consented ? '연산 중단' : '연산 참여'}</button>
         </section>
-        <section className="an-card an-card-pad"><div className="an-participant-heading"><h2>함께하는 기기</h2><span>{connectedParticipants.length}</span></div><ul className="an-participants">{room?.participants.map((participant, index) => <li key={participant.id} className={`an-participant ${participant.connected ? '' : 'offline'}`} data-testid="participant" data-self={participant.id === room.selfId ? 'true' : 'false'} data-completed={participant.completedFrames} data-connected={participant.connected ? 'true' : 'false'}><span className="an-avatar">{String(index + 1).padStart(2, '0')}</span><div className="an-participant-name"><strong>{participant.name}{participant.id === room.selfId && <i>내 기기</i>}</strong><small>{!participant.connected ? '연결 끊김' : participant.activeFrame !== null ? '프레임 처리 중' : participant.consented ? '연산 대기 중' : '구경 중'} · GPU {participant.gpuFrames}</small></div><span className="an-participant-contribution"><b>{participant.completedFrames}</b> 프레임</span></li>)}</ul></section>
-        <details className="an-info-details"><summary>작업 정보</summary><p>참여한 기기가 프레임을 받아 GPU·CPU로 보정해요. 완료한 기기가 다음 프레임을 가져가요. 서버는 영상 분리와 MP4 인코딩을 담당해요.</p>{job && <p>프레임 처리 {seconds(job.renderMs)} · 인코딩 {seconds(job.encodeMs)}<br />처리 데이터 {(job.resultBytes / 1024 / 1024).toFixed(1)} MB · 재배정 {job.retries}회</p>}<p>여러 탭의 자원 한도는 합산돼요. 방과 영상은 만료되거나 서버가 재시작되면 삭제돼요.</p></details>
+        <section className="an-card an-card-pad"><div className="an-participant-heading"><h2>함께하는 기기</h2><span>{connectedParticipants.length}</span></div><ul className="an-participants">{room?.participants.map((participant, index) => <li key={participant.id} className={`an-participant ${participant.connected ? '' : 'offline'}`} data-testid="participant" data-self={participant.id === room.selfId ? 'true' : 'false'} data-completed={participant.completedFrames} data-connected={participant.connected ? 'true' : 'false'}><span className="an-avatar" style={{ color: 'white', background: deviceColors.get(participant.id) }}>{String(index + 1).padStart(2, '0')}</span><div className="an-participant-name"><strong>{participant.name}{participant.id === room.selfId && <i>내 기기</i>}</strong><small>{!participant.connected ? '연결 끊김' : participant.activeFrame !== null ? '프레임 처리 중' : participant.consented ? '연산 대기 중' : '구경 중'} · GPU {participant.gpuFrames}</small></div><span className="an-participant-contribution"><b>{participant.completedFrames}</b> 프레임</span></li>)}</ul></section>
+        <details className="an-info-details"><summary>작업 정보</summary><p>참여한 기기가 프레임을 받아 GPU·CPU로 보정해요. 완료한 기기가 다음 프레임을 가져가요. 서버는 영상 분리와 MP4 인코딩을 담당해요.</p>{job && <p>프레임 처리 {seconds(job.renderMs)} · 인코딩 {seconds(job.encodeMs)}<br />처리 데이터 {(job.resultBytes / 1024 / 1024).toFixed(1)} MB · 재배정 {job.retries}회</p>}<p>여러 탭의 자원 한도는 합산돼요. 방과 영상은 만료되면 삭제돼요. 영구 저장소 없이 운영하는 서버에서는 재시작할 때도 삭제돼요.</p></details>
       </aside></div>
     </main></div>;
 }
 
 export default function VideoApp() {
-  const match = location.pathname.match(/^\/video\/([a-zA-Z0-9_-]+)\/?$/);
+  // Room IDs may carry the owning server instance as `app1.<random>`.
+  const match = location.pathname.match(/^\/video\/([a-zA-Z0-9._-]+)\/?$/);
   const invite = new URLSearchParams(location.hash.slice(1)).get('invite');
   if (match && !invite) return <div className="an-app"><header className="an-header"><Brand /></header><main className="an-card an-invalid"><h1>초대 링크를 확인해 주세요</h1><p>초대받은 전체 링크로 참여해 주세요.</p><a className="an-button primary" href="/">홈으로 돌아가기</a></main></div>;
   return match && invite ? <Studio roomId={match[1]} inviteToken={invite} /> : <Home />;

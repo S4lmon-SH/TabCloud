@@ -8,20 +8,32 @@ import { registerAnimation } from './animation.js';
 import type { AnimationCoordinator } from './animation-coordinator.js';
 import { registerVideo } from './video.js';
 import type { VideoCoordinator } from './video-coordinator.js';
+import { createMetrics } from './metrics.js';
+import type { Persistence } from './storage/index.js';
 
 export type ServerOptions = Partial<ServerConfig> & {
   staticDir?: string;
   logger?: boolean;
   now?: () => number;
+  /** Durable room state and video files; omitted means in-memory rooms and temp files only. */
+  persistence?: Persistence;
+  /** Prefix of new video room IDs, used by a reverse proxy to pin each room to one instance. */
+  routingPrefix?: string;
+  /** Serve Prometheus metrics at /metrics. With a token, scrapers must send it as a Bearer token. */
+  metrics?: { enabled: boolean; token?: string };
+  /** Fastify trustProxy: hop count, CIDR list or boolean. Needed for per-IP limits behind a proxy. */
+  trustProxy?: boolean | number | string;
 };
 
 export type TabCloudServer = FastifyInstance & { coordinator: Coordinator; animation: AnimationCoordinator; video: VideoCoordinator };
 
 export async function buildServer(options: ServerOptions = {}): Promise<TabCloudServer> {
-  const { staticDir, logger = false, now = Date.now, ...overrides } = options;
+  const { staticDir, logger = false, now = Date.now, persistence, routingPrefix, metrics: metricsOption, trustProxy = false, ...overrides } = options;
   const config: ServerConfig = { ...DEFAULT_CONFIG, ...overrides };
   validateConfig(config);
-  const app = Fastify({ logger, bodyLimit: 1024, trustProxy: false, requestTimeout: 600_000 });
+  // Fastify accepts a hop count at runtime although its typings omit numbers.
+  const app = Fastify({ logger, bodyLimit: 1024, trustProxy: trustProxy as boolean | string, requestTimeout: 600_000 });
+  const metrics = metricsOption?.enabled ? createMetrics(routingPrefix ?? persistence?.instance ?? 'default') : null;
   const coordinator = new Coordinator(config, now);
   app.decorate('coordinator', coordinator);
   const wss = new WebSocketServer({ noServer: true, maxPayload: LIMITS.maxMessageBytes, perMessageDeflate: false });
@@ -78,7 +90,28 @@ export async function buildServer(options: ServerOptions = {}): Promise<TabCloud
     return payload;
   });
 
+  if (metrics) {
+    app.addHook('onResponse', async (request, reply) => {
+      // Route patterns (not raw URLs) keep label cardinality bounded.
+      const route = request.routeOptions.url ?? 'unmatched';
+      if (route === '/metrics') return;
+      metrics.observeRequest(request.method, route, reply.statusCode, reply.elapsedTime / 1000);
+    });
+  }
+
+  // Liveness: the process answers. Readiness: its storage backends answer too.
   app.get('/healthz', async () => ({ status: 'ok' }));
+  app.get('/readyz', async (_request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (!persistence) return { status: 'ready', storage: 'memory' };
+    try {
+      await Promise.all([persistence.state.ping(), persistence.objects.ping()]);
+      return { status: 'ready', storage: `${persistence.state.kind}+${persistence.objects.kind}` };
+    } catch (error) {
+      app.log.warn({ err: error }, 'readiness check failed');
+      return reply.code(503).send({ status: 'unavailable' });
+    }
+  });
   app.post('/api/rooms', async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
     if (request.headers.origin && !allowedOrigin(request.headers.origin, request.headers.host)) {
@@ -103,7 +136,16 @@ export async function buildServer(options: ServerOptions = {}): Promise<TabCloud
   });
 
   app.decorate('animation', await registerAnimation(app, config, now, allowedOrigin));
-  app.decorate('video', await registerVideo(app, config, now, allowedOrigin));
+  const video = await registerVideo(app, config, now, allowedOrigin, { persistence, routingPrefix, events: metrics?.events });
+  app.decorate('video', video.coordinator);
+
+  if (metrics) {
+    app.get('/metrics', async (request, reply) => {
+      if (metricsOption?.token && request.headers.authorization !== `Bearer ${metricsOption.token}`) return reply.code(401).send({ code: 'AUTH_REQUIRED' });
+      metrics.update(video.coordinator.stats(), { video: video.socketCount(), legacy: wss.clients.size });
+      return reply.type(metrics.registry.contentType).header('Cache-Control', 'no-store').send(await metrics.registry.metrics());
+    });
+  }
 
   if (staticDir) {
     await app.register(fastifyStatic, { root: staticDir, prefix: '/', index: ['index.html'] });
@@ -117,6 +159,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<TabCloud
 
   app.server.on('upgrade', (request, socket, head) => {
     const reject = (status: string) => { socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); };
+    if (video.upgrade(request, socket, head)) return;
     if (request.url !== '/ws') { reject('404 Not Found'); return; }
     if (!allowedOrigin(request.headers.origin, request.headers.host)) { reject('403 Forbidden'); return; }
     // Include sockets whose participant detached but whose close handshake is still pending.
@@ -130,5 +173,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<TabCloud
     coordinator.close();
     await new Promise<void>((resolve) => wss.close(() => resolve()));
   });
+  // Runs after every preClose hook, so the video coordinator has saved its rooms first.
+  if (persistence) app.addHook('onClose', async () => { await Promise.allSettled([persistence.state.close(), persistence.objects.close()]); });
   return app as unknown as TabCloudServer;
 }

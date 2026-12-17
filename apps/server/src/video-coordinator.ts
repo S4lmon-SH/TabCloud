@@ -1,4 +1,4 @@
-import { randomBytes, randomInt } from 'node:crypto';
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Readable } from 'node:stream';
@@ -9,22 +9,53 @@ import {
 } from '@tabcloud/shared';
 import { processVideoPixel } from '@tabcloud/compute';
 import type { ServerConfig } from './config.js';
-import { MAX_VIDEO_OUTPUT_BYTES, MAX_VIDEO_THUMBNAIL_BYTES, VideoFiles, VideoFileError, type VideoPipeline } from './video-files.js';
+import { MAX_VIDEO_OUTPUT_BYTES, MAX_VIDEO_THUMBNAIL_BYTES, SOURCE_AUDIO_BYTES, VideoFiles, VideoFileError, type VideoPipeline } from './video-files.js';
+import type { Persistence, StoredVideoRoom } from './storage/index.js';
 
 const id = () => randomBytes(16).toString('base64url');
 const token = () => randomBytes(32).toString('base64url');
+/** Secrets are kept only as hashes, in memory and in the durable state store. */
+const hashSecret = (secret: string) => createHash('sha256').update(secret).digest('base64url');
+function secretMatches(secret: string, hash: string): boolean {
+  const actual = Buffer.from(hashSecret(secret)); const expected = Buffer.from(hash);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
 const MAX_ALLOCATIONS = 1;
 const MAX_DISK_BYTES = 4.5 * 1024 ** 3;
 const JOB_DEADLINE_MS = 3 * 60 * 60 * 1000;
 const ROOM_TTL_MS = 4 * 60 * 60 * 1000;
+/** Restored rooms continue from a revision far above anything a client saw before the restart. */
+const RESTORED_REVISION_GAP = 1_000_000_000;
+const RESTART_MESSAGE = '서버가 다시 시작되어 작업이 중단됐어요. 같은 원본으로 다시 시작해 주세요.';
+const SOURCE_LOST_MESSAGE = '서버가 다시 시작되어 원본을 복구하지 못했어요. 다시 업로드해 주세요.';
 
 export class VideoError extends Error {
   constructor(readonly statusCode: number, readonly code: string, message: string) { super(message); }
 }
 function fail(status: number, code: string, message: string): never { throw new VideoError(status, code, message); }
 
+/** Hooks for metrics, push notifications and logging. All are optional and must not throw. */
+export interface VideoEvents {
+  roomChanged?(roomId: string): void;
+  frameAccepted?(engine: 'cpu' | 'gpu' | 'mixed', computeMs: number): void;
+  frameRejected?(reason: 'invalid_pixels' | 'invalid_result'): void;
+  frameReleased?(): void;
+  jobFinished?(status: 'completed' | 'failed' | 'cancelled', wallMs: number | null): void;
+  error?(error: unknown, context: string): void;
+}
+export interface VideoCoordinatorOptions {
+  persistence?: Persistence;
+  /** When set, new room IDs start with `<routingPrefix>.` so a proxy can pin a room to this process. */
+  routingPrefix?: string;
+  events?: VideoEvents;
+}
+export interface VideoStats {
+  rooms: number; participantsConnected: number; participantsConsented: number;
+  jobs: Record<VideoJobSnapshot['status'], number>; sourcesPreparing: number; reservedDiskBytes: number;
+}
+
 interface Participant extends VideoParticipant {
-  token: string; lastSeen: number; revoked: boolean; activeAttempt: string | null;
+  tokenHash: string; lastSeen: number; revoked: boolean; activeAttempt: string | null;
 }
 interface Frame {
   index: number; owner: string | null; attemptId: string | null; startedAt: number; expiresAt: number;
@@ -35,13 +66,17 @@ interface Job {
   uploads: Set<Promise<void>>; controller: AbortController; pipeline: VideoPipeline | null; work: Promise<void> | null;
   eof: boolean; encodeMs: number;
   cleanup: Promise<void> | null;
+  /** The completed MP4 is in the object store. */
+  archived: boolean; archiving: Promise<void> | null;
 }
 interface Source {
   public: VideoSourceSnapshot; directory: string; reservedBytes: number; controller: AbortController;
   receiving: Promise<void>; preparation: Promise<void> | null; cleanup: Promise<void> | null;
+  /** The original upload, audio and preview are in the object store. */
+  archived: boolean; archiving: Promise<void> | null;
 }
 interface Room {
-  id: string; inviteToken: string; hostToken: string; expiresAt: number; lastActiveAt: number;
+  id: string; inviteTokenHash: string; hostTokenHash: string; expiresAt: number; lastActiveAt: number;
   participants: Map<string, Participant>; job: Job | null; starting: boolean;
   revision: number; generation: number; source: Source | null; pendingSource: Source | null;
 }
@@ -58,16 +93,54 @@ export class VideoCoordinator {
   private readonly cleanups = new Set<Promise<void>>();
   private uploading = 0;
   private closed = false;
+  private readonly persistence: Persistence | undefined;
+  private readonly events: VideoEvents;
+  private readonly routingPrefix: string | undefined;
+  /** Rooms whose durable record must be rewritten (or deleted when the room is gone). */
+  private readonly dirty = new Set<string>();
+  private flushing: Promise<void> = Promise.resolve();
+  private flushTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(readonly files: VideoFiles, private readonly config: ServerConfig, private readonly now: () => number) {}
+  constructor(readonly files: VideoFiles, private readonly config: ServerConfig, private readonly now: () => number, options: VideoCoordinatorOptions = {}) {
+    this.persistence = options.persistence;
+    this.events = options.events ?? {};
+    this.routingPrefix = options.routingPrefix;
+    if (this.persistence) {
+      this.flushTimer = setInterval(() => { void this.flush(); }, 1000);
+      this.flushTimer.unref();
+    }
+  }
+
+  get persistent(): boolean { return Boolean(this.persistence); }
+
+  /** Record that a room changed: clients are notified and the durable copy is rewritten. */
+  private changed(room: Room | string): void {
+    const roomId = typeof room === 'string' ? room : room.id;
+    if (this.persistence) this.dirty.add(roomId);
+    try { this.events.roomChanged?.(roomId); } catch { /* notifications are best effort */ }
+  }
 
   createRoom(): VideoRoomCreated {
     this.sweep();
     if (this.closed || this.rooms.size >= this.config.maxRooms) fail(503, 'ROOM_LIMIT', '잠시 후 새 작업실을 만들어 주세요.');
-    const room: Room = { id: id(), inviteToken: token(), hostToken: token(), expiresAt: this.now() + Math.max(this.config.roomTtlMs, ROOM_TTL_MS),
+    const inviteToken = token(); const hostToken = token();
+    const room: Room = { id: this.routingPrefix ? `${this.routingPrefix}.${id()}` : id(), inviteTokenHash: hashSecret(inviteToken), hostTokenHash: hashSecret(hostToken),
+      expiresAt: this.now() + Math.max(this.config.roomTtlMs, ROOM_TTL_MS),
       lastActiveAt: this.now(), participants: new Map(), job: null, starting: false, revision: 0, generation: 0, source: null, pendingSource: null };
     this.rooms.set(room.id, room);
-    return { roomId: room.id, inviteToken: room.inviteToken, hostToken: room.hostToken, expiresAt: room.expiresAt };
+    this.changed(room);
+    return { roomId: room.id, inviteToken, hostToken, expiresAt: room.expiresAt };
+  }
+
+  stats(): VideoStats {
+    const jobs: VideoStats['jobs'] = { rendering: 0, encoding: 0, completed: 0, failed: 0, cancelled: 0 };
+    let participantsConnected = 0; let participantsConsented = 0; let sourcesPreparing = 0;
+    for (const room of this.rooms.values()) {
+      for (const p of room.participants.values()) { if (p.connected) participantsConnected += 1; if (p.consented) participantsConsented += 1; }
+      if (room.job) jobs[room.job.public.status] += 1;
+      if (room.pendingSource) sourcesPreparing += 1;
+    }
+    return { rooms: this.rooms.size, participantsConnected, participantsConsented, jobs, sourcesPreparing, reservedDiskBytes: this.allocatedBytes() };
   }
 
   private room(roomId: string): Room {
@@ -79,8 +152,8 @@ export class VideoCoordinator {
   join(roomId: string, input: { inviteToken: string; hostToken?: string; name: string }): VideoJoinResult {
     this.sweep();
     const room = this.room(roomId);
-    if (room.inviteToken !== input.inviteToken) fail(403, 'INVALID_INVITE', '초대 링크를 확인해 주세요.');
-    if (input.hostToken !== undefined && input.hostToken !== room.hostToken) fail(403, 'INVALID_HOST', '방장 정보가 올바르지 않아요.');
+    if (!secretMatches(input.inviteToken, room.inviteTokenHash)) fail(403, 'INVALID_INVITE', '초대 링크를 확인해 주세요.');
+    if (input.hostToken !== undefined && !secretMatches(input.hostToken, room.hostTokenHash)) fail(403, 'INVALID_HOST', '방장 정보가 올바르지 않아요.');
     const connected = [...room.participants.values()].filter((p) => p.connected);
     if (connected.length >= this.config.maxParticipants || this.connectedCount() >= this.config.maxConnections) fail(503, 'PARTICIPANT_LIMIT', '참여 인원이 가득 찼어요.');
     if (room.participants.size >= this.config.maxParticipantHistory) {
@@ -88,22 +161,26 @@ export class VideoCoordinator {
       if (old) room.participants.delete(old.id);
       else fail(503, 'PARTICIPANT_LIMIT', '참여 기록 한도에 도달했어요.');
     }
-    const participant: Participant = { id: id(), token: token(), name: input.name, role: input.hostToken ? 'host' : 'participant', connected: true,
+    const participantToken = token();
+    const participant: Participant = { id: id(), tokenHash: hashSecret(participantToken), name: input.name, role: input.hostToken ? 'host' : 'participant', connected: true,
       consented: false, completedFrames: 0, computeMs: 0, activeFrame: null, activeAttempt: null, lastSeen: this.now(), revoked: false, gpuFrames: 0, cpuFrames: 0 };
     room.participants.set(participant.id, participant);
     room.lastActiveAt = this.now();
-    return { participantId: participant.id, participantToken: participant.token, snapshot: this.snapshot({ room, participant }) };
+    this.changed(room);
+    return { participantId: participant.id, participantToken, snapshot: this.snapshot({ room, participant }) };
   }
 
   auth(roomId: string, authorization: string | undefined): VideoAuth {
     const room = this.room(roomId);
     const credential = authorization?.match(/^Bearer ([A-Za-z0-9_-]{43})$/)?.[1];
-    const participant = credential && [...room.participants.values()].find((p) => p.token === credential && !p.revoked);
+    const tokenHash = credential ? hashSecret(credential) : null;
+    const participant = tokenHash && [...room.participants.values()].find((p) => p.tokenHash === tokenHash && !p.revoked);
     if (!participant) fail(401, 'AUTH_REQUIRED', '초대 링크로 다시 참여해 주세요.');
     if (!participant.connected) {
       if ([...room.participants.values()].filter((p) => p.connected).length >= this.config.maxParticipants || this.connectedCount() >= this.config.maxConnections) fail(503, 'PARTICIPANT_LIMIT', '참여 인원이 가득 찼어요.');
       participant.connected = true;
       participant.consented = false;
+      this.changed(room);
     }
     participant.lastSeen = this.now();
     room.lastActiveAt = this.now();
@@ -121,7 +198,7 @@ export class VideoCoordinator {
     return {
       id: room.id, revision: ++room.revision, expiresAt: room.expiresAt, hostConnected: [...room.participants.values()].some((p) => p.connected && p.role === 'host'),
       selfId: participant.id, role: participant.role,
-      participants: [...room.participants.values()].map(({ token: _token, lastSeen: _lastSeen, revoked: _revoked, activeAttempt: _activeAttempt, ...visible }) => ({ ...visible })),
+      participants: [...room.participants.values()].map(({ tokenHash: _tokenHash, lastSeen: _lastSeen, revoked: _revoked, activeAttempt: _activeAttempt, ...visible }) => ({ ...visible })),
       job: room.job ? { ...room.job.public, settings: { ...room.job.public.settings }, output: { ...room.job.public.output }, frames: recentFrames,
         frameOwners: Object.fromEntries(recentFrames.map((index) => [String(index), room.job!.public.frameOwners[String(index)]!])) } : null,
       source: room.pendingSource || room.source ? { ...(room.pendingSource ?? room.source)!.public } : null,
@@ -131,6 +208,7 @@ export class VideoCoordinator {
   consent(auth: VideoAuth, enabled: boolean): VideoSnapshot {
     if (!enabled) this.releaseParticipant(auth.room, auth.participant);
     auth.participant.consented = enabled;
+    this.changed(auth.room);
     return this.snapshot(auth);
   }
 
@@ -152,8 +230,10 @@ export class VideoCoordinator {
     if (this.allocatedBytes() + VIDEO_LIMITS.maxUploadBytes > MAX_DISK_BYTES) fail(503, 'STORAGE_CAPACITY', '동영상 보관 공간이 부족해요.');
     let resolveReceiving!: () => void;
     const source: Source = { public: { id: id(), status: 'preparing', width: 0, height: 0, frames: 0, fps: 24, durationSeconds: 0, sourceBytes: 0, hasAudio: false, failureReason: null },
-      directory: '', reservedBytes: VIDEO_LIMITS.maxUploadBytes, controller: new AbortController(), receiving: new Promise((resolve) => { resolveReceiving = resolve; }), preparation: null, cleanup: null };
+      directory: '', reservedBytes: VIDEO_LIMITS.maxUploadBytes, controller: new AbortController(), receiving: new Promise((resolve) => { resolveReceiving = resolve; }), preparation: null, cleanup: null,
+      archived: false, archiving: null };
     this.sources.add(source); this.preparing = source; room.pendingSource = source;
+    this.changed(room);
     let finished = false;
     const finish = () => { if (!finished) { finished = true; resolveReceiving(); } };
     try {
@@ -183,8 +263,10 @@ export class VideoCoordinator {
           const priorSource = room.source; const priorJob = room.job;
           source.public = { ...source.public, ...metadata, status: 'ready', failureReason: null };
           room.source = source; room.pendingSource = null; room.job = null;
-          if (priorJob) await this.cleanup(priorJob);
-          if (priorSource) await this.cleanupSource(priorSource);
+          this.changed(room);
+          this.archiveSource(room, source);
+          if (priorJob) { await this.cleanup(priorJob); this.discardObjects(this.jobPrefix(room.id, priorJob.public.id), priorJob.archiving); }
+          if (priorSource) { await this.cleanupSource(priorSource); this.discardObjects(this.sourcePrefix(room.id, priorSource.public.id), priorSource.archiving); }
         } catch (error) { this.sourceFailed(room, source, error); }
         // Failed/cancelled preparation keeps the global slot until cleanupSource
         // has closed its processes and removed its files; sourceFailed releases it.
@@ -214,6 +296,7 @@ export class VideoCoordinator {
       if (room.source?.public.status === 'ready') room.source.public.failureReason = source.public.failureReason;
       else room.source = source;
     }
+    this.changed(room);
     const pending = this.cleanupSource(source);
     this.cleanups.add(pending);
     void pending.finally(() => { this.cleanups.delete(pending); if (this.preparing === source) this.preparing = null; }).catch(() => {});
@@ -231,7 +314,13 @@ export class VideoCoordinator {
     const generation = room.generation;
     room.starting = true;
     try {
-      if (room.job) { await this.cleanup(room.job); room.job = null; }
+      if (room.job) {
+        const prior = room.job;
+        await this.cleanup(prior); room.job = null;
+        this.discardObjects(this.jobPrefix(room.id, prior.public.id), prior.archiving);
+      }
+      // After a restart the source exists only in the object store until a job needs it again.
+      if (!source.directory) await this.ensureLocalSource(room, source);
       if (this.closed || this.rooms.get(room.id) !== room) fail(404, 'ROOM_NOT_FOUND', '작업실이 만료됐어요.');
       if (generation !== room.generation) fail(409, 'JOB_CANCELLED', '작업 시작이 취소됐어요.');
       if (this.preparing) fail(503, 'PREPARATION_BUSY', '동영상 준비와 정리가 끝난 뒤 시작해 주세요.');
@@ -251,6 +340,7 @@ export class VideoCoordinator {
           totalFrames: frames, completedFrames: 0, frames: [], frameOwners: {}, retries: 0,
           startedAt: this.now(), finishedAt: null, renderMs: null, encodeMs: null, wallMs: null, computeMs: 0, resultBytes: 0, videoBytes: 0, failureReason: null },
         source, directory: '', reservedBytes, frames: [], uploads: new Set(), controller: new AbortController(), pipeline: null, work: null, eof: false, encodeMs: 0, cleanup: null,
+        archived: false, archiving: null,
       };
       this.allocations.add(job);
       try { job.directory = await this.files.createDirectory(`job-${jobId}`); }
@@ -265,6 +355,7 @@ export class VideoCoordinator {
       } catch (error) {
         this.finish(room, 'failed', error instanceof VideoFileError ? error.message : '동영상 처리를 시작하지 못했어요. 다시 시작해 주세요.');
       }
+      this.changed(room);
       return this.snapshot(auth);
     } finally { room.starting = false; }
   }
@@ -274,6 +365,7 @@ export class VideoCoordinator {
     auth.room.generation += 1;
     if (auth.room.pendingSource) this.sourceFailed(auth.room, auth.room.pendingSource, new VideoError(409, 'UPLOAD_CANCELLED', '동영상 준비를 취소했어요.'));
     if (auth.room.job && ['rendering', 'encoding'].includes(auth.room.job.public.status)) this.finish(auth.room, 'cancelled');
+    this.changed(auth.room);
     return this.snapshot(auth);
   }
 
@@ -291,6 +383,7 @@ export class VideoCoordinator {
     frame.owner = auth.participant.id; frame.attemptId = id(); frame.startedAt = this.now(); frame.expiresAt = this.now() + Math.min(this.config.leaseMs, this.config.animationMaxAttemptMs);
     frame.rows = 0; frame.attempts += 1;
     auth.participant.activeFrame = frame.index; auth.participant.activeAttempt = frame.attemptId;
+    this.changed(auth.room);
     return this.assignment(job, frame);
   }
 
@@ -353,6 +446,7 @@ export class VideoCoordinator {
     this.active(auth, attempt);
     const { width, height } = job.public;
     if (pixels.length !== width * height * 4 || !Number.isFinite(computeMs) || computeMs < 0 || computeMs > this.config.animationMaxAttemptMs) {
+      this.events.frameRejected?.('invalid_result');
       this.release(auth.room, frame); fail(400, 'INVALID_RESULT', '프레임 크기 또는 계산 시간이 올바르지 않아요.');
     }
     const input = await this.files.sourceFrame(job.directory, frame.index, width, height);
@@ -362,6 +456,7 @@ export class VideoCoordinator {
       const offset = randomInt(width * height);
       const expected = processVideoPixel(input, task, offset % width, Math.floor(offset / width));
       if (expected.some((value, channel) => value !== pixels[offset * 4 + channel])) {
+        this.events.frameRejected?.('invalid_pixels');
         this.release(auth.room, frame); fail(422, 'INVALID_PIXELS', '계산 결과를 확인하지 못해 다시 배정했어요.');
       }
     }
@@ -380,6 +475,8 @@ export class VideoCoordinator {
       job.public.completedFrames += 1; job.public.frames.push(frame.index); job.public.frames.sort((a, b) => a - b);
       job.public.frameOwners[String(frame.index)] = auth.participant.id;
       job.public.computeMs += computeMs; job.public.resultBytes += pixels.length;
+      this.events.frameAccepted?.(engine, computeMs);
+      this.changed(auth.room);
       if (job.frames.every((entry) => entry.done)) this.advanceWindow(auth.room, job, true);
     } finally { await prepared.discard(); }
   }
@@ -389,6 +486,7 @@ export class VideoCoordinator {
   leave(auth: VideoAuth): void {
     this.releaseParticipant(auth.room, auth.participant);
     auth.participant.consented = false; auth.participant.connected = false; auth.participant.revoked = true;
+    this.changed(auth.room);
   }
 
   private releaseParticipant(room: Room, participant: Participant): void {
@@ -404,6 +502,8 @@ export class VideoCoordinator {
     frame.owner = null; frame.attemptId = null;
     const job = room.job!;
     job.public.retries += 1;
+    this.events.frameReleased?.();
+    this.changed(room);
     if (frame.attempts > this.config.maxRetries && job.public.status === 'rendering') this.finish(room, 'failed', '반복해서 중단된 프레임이 있어요. 다시 시작해 주세요.');
   }
 
@@ -417,13 +517,16 @@ export class VideoCoordinator {
     job.public.finishedAt = this.now(); job.public.wallMs = this.now() - job.public.startedAt;
     this.clearConsent(room);
     for (const frame of job.frames) { frame.owner = null; frame.attemptId = null; }
+    this.events.jobFinished?.(status, job.public.wallMs);
+    this.changed(room);
     this.scheduleCleanup(job);
   }
 
   private advanceWindow(room: Room, job: Job, encodePrevious: boolean): void {
     if (job.work || job.public.status !== 'rendering') return;
     job.public.phase = encodePrevious ? 'encoding-segment' : 'decoding';
-    const current = () => room.job === job && !job.controller.signal.aborted && !this.closed
+    this.changed(room);
+    const current =() => room.job === job && !job.controller.signal.aborted && !this.closed
       && ['rendering', 'encoding'].includes(job.public.status);
     const finalize = async () => {
       job.public.totalFrames = job.public.completedFrames;
@@ -445,6 +548,9 @@ export class VideoCoordinator {
       job.encodeMs += this.now() - started;
       job.public.videoBytes = bytes; job.public.status = 'completed'; job.public.finishedAt = this.now();
       job.public.encodeMs = job.encodeMs; job.public.wallMs = this.now() - job.public.startedAt;
+      this.events.jobFinished?.('completed', job.public.wallMs);
+      this.changed(room);
+      this.archiveJob(room, job);
     };
     job.work = (async () => {
       try {
@@ -471,8 +577,14 @@ export class VideoCoordinator {
           owner: null, attemptId: null, startedAt: 0, expiresAt: 0, rows: 0, attempts: 0, done: false, uploading: false }));
         if (!job.frames.length) { await finalize(); return; }
         job.public.phase = 'processing';
+        // Waiting participants can request the new frames immediately.
+        this.changed(room);
       } catch (error) {
-        if (current()) this.finish(room, 'failed', error instanceof VideoFileError ? error.message : '영상을 준비하거나 저장하지 못했어요. 다시 시작해 주세요.');
+        if (current()) {
+          // Operators need the real cause (FFmpeg output, disk errors); users get a short message.
+          this.events.error?.(error, 'video pipeline');
+          this.finish(room, 'failed', error instanceof VideoFileError ? error.message : '영상을 준비하거나 저장하지 못했어요. 다시 시작해 주세요.');
+        }
       } finally { job.work = null; }
     })();
   }
@@ -495,13 +607,18 @@ export class VideoCoordinator {
     this.requireHost(auth);
     const source = auth.room.source;
     if (!source || source.public.id !== sourceId || source.public.status !== 'ready') fail(404, 'SOURCE_NOT_READY', '아직 원본 준비가 끝나지 않았어요.');
-    return this.files.sourcePreview(source.directory);
+    if (source.directory) return this.files.sourcePreview(source.directory);
+    if (this.persistence && source.archived) return this.persistence.objects.getBuffer(`${this.sourcePrefix(auth.room.id, source.public.id)}/preview.png`, MAX_VIDEO_THUMBNAIL_BYTES);
+    return fail(404, 'SOURCE_NOT_READY', '원본 미리보기를 찾을 수 없어요.');
   }
 
-  video(auth: VideoAuth, jobId: string) {
+  async video(auth: VideoAuth, jobId: string): Promise<Readable> {
     const job = auth.room.job;
     if (!job || job.public.id !== jobId || job.public.status !== 'completed') fail(404, 'VIDEO_NOT_READY', '아직 영상이 완성되지 않았어요.');
-    return this.files.video(job.directory);
+    if (job.directory) return this.files.video(job.directory);
+    // Restored after a restart: stream the archived MP4 from the object store.
+    if (this.persistence && job.archived) return this.persistence.objects.getStream(`${this.jobPrefix(auth.room.id, job.public.id)}/video.mp4`);
+    return fail(404, 'VIDEO_NOT_READY', '완성 영상을 찾을 수 없어요.');
   }
 
   sweep(): void {
@@ -511,10 +628,14 @@ export class VideoCoordinator {
         if (room.job) { if (['rendering', 'encoding'].includes(room.job.public.status)) this.finish(room, 'cancelled'); else this.scheduleCleanup(room.job); }
         if (room.pendingSource) this.sourceFailed(room, room.pendingSource, new Error('Room expired.'));
         if (room.source) this.scheduleSourceCleanup(room.source);
+        // The durable record and every archived file of the room go with it.
+        this.changed(room.id);
+        this.discardObjects(`rooms/${room.id}`, Promise.all([room.source?.archiving, room.job?.archiving]));
         continue;
       }
       for (const participant of room.participants.values()) if (participant.connected && this.now() - participant.lastSeen >= this.config.heartbeatTimeoutMs) {
         this.releaseParticipant(room, participant); participant.connected = false; participant.consented = false;
+        this.changed(room);
       }
       const job = room.job;
       if (!job || !['rendering', 'encoding'].includes(job.public.status)) continue;
@@ -532,6 +653,8 @@ export class VideoCoordinator {
   private cleanup(job: Job): Promise<void> {
     if (!job.cleanup) job.cleanup = (async () => {
       job.controller.abort(); job.pipeline?.stop();
+      // An upload to the object store still reads the local MP4.
+      await job.archiving?.catch(() => {});
       await Promise.all([...job.uploads]);
       if (job.work) await job.work;
       if (job.pipeline) await job.pipeline.close();
@@ -552,6 +675,7 @@ export class VideoCoordinator {
       source.controller.abort();
       await source.receiving;
       if (source.preparation) await source.preparation;
+      await source.archiving?.catch(() => {});
       // A retained source is also an input to active output encoding and sample checks.
       await Promise.all([...this.allocations].filter((job) => job.source === source).map((job) => this.cleanup(job)));
       if (source.directory) { await this.files.removeDirectory(source.directory); source.directory = ''; }
@@ -563,11 +687,164 @@ export class VideoCoordinator {
   async close(): Promise<void> {
     this.closed = true;
     for (const room of this.rooms.values()) if (room.pendingSource) this.sourceFailed(room, room.pendingSource, new Error('Server stopped.'));
-    for (const room of this.rooms.values()) if (room.job && ['rendering', 'encoding'].includes(room.job.public.status)) this.finish(room, 'cancelled');
+    // With durable storage the room survives the restart, so tell its users what happened to the job.
+    for (const room of this.rooms.values()) if (room.job && ['rendering', 'encoding'].includes(room.job.public.status)) {
+      if (this.persistence) this.finish(room, 'failed', RESTART_MESSAGE); else this.finish(room, 'cancelled');
+    }
+    // Cleanup waits for archives that are still uploading, so their records can be saved as archived.
     await Promise.all([...this.allocations].map((job) => this.cleanup(job)));
     await Promise.all([...this.sources].map((source) => this.cleanupSource(source)));
     await Promise.all(this.cleanups);
+    if (this.flushTimer) clearInterval(this.flushTimer);
+    if (this.persistence) { for (const roomId of this.rooms.keys()) this.dirty.add(roomId); await this.flush(); }
     this.rooms.clear();
     await this.files.close();
+  }
+
+  // ---------------------------------------------------------------- durable storage
+
+  private sourcePrefix(roomId: string, sourceId: string) { return `rooms/${roomId}/sources/${sourceId}`; }
+  private jobPrefix(roomId: string, jobId: string) { return `rooms/${roomId}/jobs/${jobId}`; }
+
+  private archiveSource(room: Room, source: Source): void {
+    const persistence = this.persistence;
+    if (!persistence || source.archiving) return;
+    const prefix = this.sourcePrefix(room.id, source.public.id); const directory = source.directory;
+    source.archiving = (async () => {
+      try {
+        await persistence.objects.putFile(`${prefix}/upload.bin`, join(directory, 'upload.bin'));
+        await persistence.objects.putFile(`${prefix}/preview.png`, join(directory, 'preview.png'), 'image/png');
+        if (source.public.hasAudio) await persistence.objects.putFile(`${prefix}/audio.m4a`, join(directory, 'audio.m4a'), 'audio/mp4');
+        source.archived = true;
+        this.changed(room);
+      } catch (error) { this.events.error?.(error, 'archive source'); }
+    })();
+  }
+
+  private archiveJob(room: Room, job: Job): void {
+    const persistence = this.persistence;
+    if (!persistence || job.archiving) return;
+    const key = `${this.jobPrefix(room.id, job.public.id)}/video.mp4`; const path = join(job.directory, 'video.mp4');
+    job.archiving = (async () => {
+      try {
+        await persistence.objects.putFile(key, path, 'video/mp4');
+        job.archived = true;
+        this.changed(room);
+      } catch (error) { this.events.error?.(error, 'archive video'); }
+    })();
+  }
+
+  /** Delete archived files after any upload of them has settled, so nothing is re-created afterwards. */
+  private discardObjects(prefix: string, after?: Promise<unknown> | null): void {
+    const persistence = this.persistence;
+    if (!persistence) return;
+    const pending = (async () => {
+      await after?.catch(() => {});
+      await persistence.objects.deletePrefix(prefix);
+    })().catch((error: unknown) => { this.events.error?.(error, 'delete archived files'); });
+    this.cleanups.add(pending);
+    void pending.finally(() => this.cleanups.delete(pending));
+  }
+
+  private async ensureLocalSource(room: Room, source: Source): Promise<void> {
+    const persistence = this.persistence;
+    if (!persistence || !source.archived) fail(409, 'SOURCE_REQUIRED', '동영상을 다시 업로드해 주세요.');
+    const bytes = source.public.sourceBytes + SOURCE_AUDIO_BYTES + MAX_VIDEO_THUMBNAIL_BYTES;
+    if (this.allocatedBytes() + bytes > MAX_DISK_BYTES) fail(503, 'STORAGE_CAPACITY', '동영상 보관 공간이 부족해요. 잠시 후 다시 시도해 주세요.');
+    source.reservedBytes = bytes; this.sources.add(source);
+    let directory = '';
+    try {
+      directory = await this.files.createDirectory(`source-${source.public.id}`);
+      const prefix = this.sourcePrefix(room.id, source.public.id);
+      await persistence.objects.download(`${prefix}/upload.bin`, join(directory, 'upload.bin'));
+      await persistence.objects.download(`${prefix}/preview.png`, join(directory, 'preview.png'));
+      if (source.public.hasAudio) await persistence.objects.download(`${prefix}/audio.m4a`, join(directory, 'audio.m4a'));
+      source.directory = directory;
+    } catch (error) {
+      this.events.error?.(error, 'restore source');
+      if (directory) await this.files.removeDirectory(directory).catch(() => {});
+      this.sources.delete(source); source.reservedBytes = 0;
+      fail(503, 'SOURCE_UNAVAILABLE', '보관된 원본을 불러오지 못했어요. 잠시 후 다시 시도하거나 다시 업로드해 주세요.');
+    }
+  }
+
+  private serialize(room: Room): StoredVideoRoom {
+    return {
+      version: 1, id: room.id, instance: this.persistence!.instance, inviteTokenHash: room.inviteTokenHash, hostTokenHash: room.hostTokenHash,
+      expiresAt: room.expiresAt, lastActiveAt: room.lastActiveAt, revision: room.revision, savedAt: this.now(),
+      participants: [...room.participants.values()].map((p) => ({ id: p.id, tokenHash: p.tokenHash, name: p.name, role: p.role, revoked: p.revoked,
+        completedFrames: p.completedFrames, computeMs: p.computeMs, gpuFrames: p.gpuFrames, cpuFrames: p.cpuFrames })),
+      // An upload still being received or prepared cannot survive a restart and is not stored.
+      source: room.source ? { public: { ...room.source.public }, archived: room.source.archived } : null,
+      // Frame lists and per-frame previews stay local; a restored job only offers its MP4.
+      job: room.job ? { public: { ...room.job.public, settings: { ...room.job.public.settings }, output: { ...room.job.public.output }, frames: [], frameOwners: {} }, archived: room.job.archived } : null,
+    };
+  }
+
+  /** Write changed rooms to the state store. Runs every second, on shutdown and in tests. */
+  flush(): Promise<void> {
+    const persistence = this.persistence;
+    if (!persistence) return Promise.resolve();
+    this.flushing = this.flushing.then(async () => {
+      const ids = [...this.dirty]; this.dirty.clear();
+      for (const roomId of ids) {
+        const room = this.rooms.get(roomId);
+        try {
+          if (room) await persistence.state.save(this.serialize(room));
+          else await persistence.state.delete(roomId, persistence.instance);
+        } catch (error) {
+          this.dirty.add(roomId);
+          this.events.error?.(error, 'save room state');
+        }
+      }
+    });
+    return this.flushing;
+  }
+
+  private restoredSource(snapshot: VideoSourceSnapshot, archived: boolean): Source {
+    return { public: snapshot, directory: '', reservedBytes: 0, controller: new AbortController(), receiving: Promise.resolve(), preparation: null, cleanup: null, archived, archiving: null };
+  }
+
+  /** Load this instance's rooms after a restart. Jobs that were running are reported as interrupted. */
+  async restore(): Promise<number> {
+    const persistence = this.persistence;
+    if (!persistence) return 0;
+    const records = await persistence.state.load(persistence.instance);
+    const now = this.now();
+    for (const record of records) {
+      if (record.expiresAt <= now || this.rooms.has(record.id)) {
+        if (!this.rooms.has(record.id)) { this.changed(record.id); this.discardObjects(`rooms/${record.id}`); }
+        continue;
+      }
+      const room: Room = {
+        id: record.id, inviteTokenHash: record.inviteTokenHash, hostTokenHash: record.hostTokenHash, expiresAt: record.expiresAt,
+        // Give everyone the idle window to reconnect after the restart.
+        lastActiveAt: now, revision: record.revision + RESTORED_REVISION_GAP, generation: 0, starting: false, pendingSource: null, source: null, job: null,
+        participants: new Map(record.participants.map((p) => [p.id, { ...p, connected: false, consented: false, activeFrame: null, activeAttempt: null, lastSeen: now }])),
+      };
+      if (record.source) {
+        const snapshot = { ...record.source.public };
+        if (snapshot.status === 'ready' && !record.source.archived) Object.assign(snapshot, { status: 'failed', failureReason: SOURCE_LOST_MESSAGE });
+        if (snapshot.status === 'preparing') Object.assign(snapshot, { status: 'failed', failureReason: SOURCE_LOST_MESSAGE });
+        room.source = this.restoredSource(snapshot, record.source.archived && snapshot.status === 'ready');
+      }
+      if (record.job) {
+        const snapshot = { ...record.job.public, frames: [], frameOwners: {} };
+        const archived = record.job.archived && snapshot.status === 'completed';
+        if (['rendering', 'encoding'].includes(snapshot.status) || snapshot.status === 'completed' && !archived) {
+          Object.assign(snapshot, { status: 'failed', failureReason: RESTART_MESSAGE, finishedAt: snapshot.finishedAt ?? now });
+        }
+        room.job = {
+          public: snapshot, source: room.source ?? this.restoredSource({ id: snapshot.sourceId, status: 'failed', width: 0, height: 0, frames: 0, fps: 24,
+            durationSeconds: 0, sourceBytes: 0, hasAudio: false, failureReason: SOURCE_LOST_MESSAGE }, false),
+          directory: '', frames: [], reservedBytes: 0, uploads: new Set(), controller: new AbortController(), pipeline: null, work: null,
+          eof: true, encodeMs: snapshot.encodeMs ?? 0, cleanup: null, archived, archiving: null,
+        };
+      }
+      this.rooms.set(room.id, room);
+      this.changed(room);
+    }
+    await this.flush();
+    return this.rooms.size;
   }
 }

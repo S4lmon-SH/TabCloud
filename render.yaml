@@ -1,4 +1,7 @@
-# One instance owns all room state and temporary frames. Do not enable scaling.
+# One instance owns all room state and temporary frames. Do not enable scaling here;
+# multi-instance operation needs the room-aware proxy of compose.prod.yaml (docs/PRODUCTION.md).
+# Optional durable rooms: add REDIS_URL and S3_* in the Render dashboard (see docs/PRODUCTION.md).
+# With GitHub Actions configured, deploys are triggered by RENDER_DEPLOY_HOOK_URL after CI passes.
 services:
   - type: web
     name: tabcloud-api

@@ -153,8 +153,9 @@ export class VideoPipeline {
       const name = `segment-${frameName(start)}.mp4`; const path = join(this.directory, name);
       const remaining = MAX_VIDEO_OUTPUT_BYTES - this.segmentBytes;
       if (remaining <= 1024) invalid('완성 영상이 512 MiB를 넘어요. 화질을 낮춰 다시 시도해 주세요.');
+      // No -thread_queue_size: FFmpeg 8+ treats it as a muxer option and rejects it here.
       const encoded = await ffmpeg(['-loglevel', 'error', '-framerate', rationalFps(this.fps), '-start_number', String(start),
-        '-thread_queue_size', '1', '-threads', '1', '-i', join(this.directory, '%06d.ppm'), '-frames:v', String(end - start), '-an',
+        '-threads', '1', '-i', join(this.directory, '%06d.ppm'), '-frames:v', String(end - start), '-an',
         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', String({ high: 18, balanced: 20, compact: 24 }[this.output.quality]),
         '-tune', 'zerolatency', '-x264-params', 'rc-lookahead=0:sync-lookahead=0',
         '-pix_fmt', 'yuv420p', '-threads', '1', '-filter_threads', '1', '-bf', '0', '-g', String(getVideoFrameWindow(this.width, this.height)),

@@ -8,6 +8,8 @@
 
 웹은 Vercel, 렌더링 서버는 Render Free를 사용합니다. 한동안 접속하지 않았으면 서버를 깨우는 데 약 1분이 걸릴 수 있습니다. 방 생성 전 최대 90초 동안 연결을 기다립니다. 서버 재시작·절전 시 방과 결과가 초기화되는 시연용 배포입니다.
 
+**실서비스 구성**: Redis·S3 호환 저장소로 방과 영상을 보존하고, 서버 여러 대를 nginx 뒤에서 운영하며, Prometheus·Grafana로 모니터링하는 구성을 함께 제공합니다. `docker compose -f compose.prod.yaml up --build -d` 한 줄로 실행할 수 있고, 자세한 내용은 [실서비스 운영 구성](docs/PRODUCTION.md)에 있습니다.
+
 기존 데모 기록: [3D 영상 예시](docs/assets/tabcloud-720p-demo.mp4) · [동일 PC의 브라우저 3개 실행 기록](docs/assets/animation-measurements.json). 이 기록은 업로드 영상 필터 성능과 별개입니다.
 
 ## 빠른 시작
@@ -101,7 +103,7 @@ pnpm exec playwright install chromium
 pnpm test:e2e
 ```
 
-`pnpm lint`는 ESLint와 전체 TypeScript 검사를 수행합니다. `pnpm test`는 계산·스키마·실제 로컬 WebSocket 서버 통합 테스트를 실행합니다. `pnpm test:e2e`는 **먼저 빌드한** 정적 앱을 사용하며, 필요하면 서버를 자동으로 실행합니다. 실패 시 `playwright-report/` 및 `test-results/`에 trace·스크린샷을 저장합니다. `pnpm check`로 전체 검증을 순서대로 실행할 수 있습니다. CI도 같은 흐름과 Docker 빌드를 실행하도록 구성했습니다.
+`pnpm lint`는 ESLint와 전체 TypeScript 검사를 수행합니다. `pnpm test`는 계산·스키마·실제 로컬 WebSocket 서버 통합 테스트를 실행합니다. `pnpm test:e2e`는 **먼저 빌드한** 정적 앱을 사용하며, 필요하면 서버를 자동으로 실행합니다. 실패 시 `playwright-report/` 및 `test-results/`에 trace·스크린샷을 저장합니다. `pnpm check`로 전체 검증을 순서대로 실행할 수 있습니다. CI도 같은 흐름에 더해 실제 Redis·S3 통합 테스트와, 운영용 이미지를 서버 2대 구성으로 띄운 영상 E2E를 실행합니다. 통과한 `main` 커밋만 GitHub Container Registry에 이미지로 올리고 배포합니다([CI/CD](docs/PRODUCTION.md#5-cicd)).
 
 E2E는 방장과 참여자 두 명의 독립 컨텍스트에서 실제 Worker 실행·각 기여도·전체 픽셀 일치·MP4 재생과 다운로드·동의·중단·이탈 복구·취소를 확인합니다. 자원 설정 저장·0% 차단·변경 시 중단과 지연된 동의 응답도 검증하며, 기존 프랙털의 PNG·단독 측정 검증을 유지합니다. **동일 머신의 컨텍스트 테스트는 물리적 기기 3대의 성능 실험이 아닙니다.** 실제 실행한 명령과 결과는 [검증 기록](docs/VALIDATION.md)에 있습니다. GitHub 원격 CI 실행은 이 로컬 검증과 별개입니다.
 
@@ -124,6 +126,8 @@ docker compose up --build -d
 docker compose logs -f tabcloud
 docker compose down
 ```
+
+서버 2대·Redis·S3·nginx·모니터링을 포함한 운영 구성은 `compose.prod.yaml`을 사용합니다([실서비스 운영 구성](docs/PRODUCTION.md)).
 
 접속 주소는 **http://localhost:3001**입니다. `.env`가 있으면 운영 제한을 컨테이너에 전달합니다. Compose의 `PORT`는 외부 포트이고 컨테이너 내부는 항상 3001입니다. HTTPS 배포에서는 `PUBLIC_ORIGIN=https://실제도메인`을 설정하고 TLS 리버스 프록시를 사용하세요. 자세한 명령과 Caddy 예시는 [배포 가이드](docs/DEPLOYMENT.md)에 있습니다.
 
@@ -152,9 +156,9 @@ docker compose down
 
 브라우저는 신뢰할 수 없는 노드입니다. 표본 검증은 일반 오류 탐지이며 악의적인 결과의 전체 무결성을 보장하지 않습니다. UI FNV-1a 체크섬은 비교용이며 암호학적 증명이 아닙니다. 자동화는 CPU 렌더의 전체 RGBA 바이트 일치와 GPU 렌더의 채널당 허용 오차를 검증합니다. HTTP 서버 로그에는 IP·경로 등 운영 정보가 남을 수 있고, 프록시 로그 보존은 운영자가 정합니다.
 
-공개 배포에는 HTTPS/WSS가 필요합니다. 서버는 origin 검사, 보안 헤더, 입력·권한·빈도·메모리 제한을 적용합니다. API의 IP 제한은 기본적으로 프록시를 신뢰하지 않으므로 역방향 프록시 뒤에서는 프록시 IP를 함께 제한할 수 있습니다. 외부 공개 서비스의 인증·참가자 차단·DDoS 방어·영속 저장·다중 서버 운영은 MVP 범위 밖입니다.
+공개 배포에는 HTTPS/WSS가 필요합니다. 서버는 origin 검사, 보안 헤더, 입력·권한·빈도·메모리 제한을 적용합니다. API의 IP 제한은 기본적으로 프록시를 신뢰하지 않으므로 역방향 프록시 뒤에서는 프록시 IP를 함께 제한할 수 있습니다. 외부 공개 서비스의 인증·참가자 차단·DDoS 방어는 아직 범위 밖입니다. 영속 저장과 다중 서버 운영은 [실서비스 운영 구성](docs/PRODUCTION.md)으로 켤 수 있습니다. 초대·방장·참가자 토큰은 서버에 해시로만 보관합니다.
 
-서버 재시작 시 모든 방과 결과가 사라집니다. 브라우저마다 Worker 실행과 백그라운드 타이머 정책이 다르며 숨김·절전 시 느려지거나 lease가 만료될 수 있습니다. 정확한 CPU 사용률은 강제하지 않습니다. 자동 브라우저 검증은 Chromium에서 수행했으며 Safari·Firefox의 모든 버전을 검증한 것은 아닙니다.
+기본 구성에서는 서버 재시작 시 모든 방과 결과가 사라집니다. 영속 저장을 켜면 영상 방·원본·완성 영상이 복구되고, 진행 중이던 작업만 중단으로 표시됩니다. 브라우저마다 Worker 실행과 백그라운드 타이머 정책이 다르며 숨김·절전 시 느려지거나 lease가 만료될 수 있습니다. 정확한 CPU 사용률은 강제하지 않습니다. 자동 브라우저 검증은 Chromium에서 수행했으며 Safari·Firefox의 모든 버전을 검증한 것은 아닙니다.
 
 ## 시간 측정의 의미
 
@@ -164,6 +168,6 @@ docker compose down
 
 `단독 시간 / 분산 시간`은 실측값이 모두 있을 때만 표시합니다. 할당→결과 수신 시간 합계는 여러 기기에서 겹치고 계산·대기 시간을 포함하므로 순수 통신 오버헤드가 아닙니다. Worker 시간은 클라이언트 보고값이며 행 단위 양보 시간도 포함합니다. 작은 작업은 분산 쪽이 더 느릴 수 있습니다. 성능 향상 수치는 보장하지 않습니다.
 
-[아키텍처](docs/ARCHITECTURE.md) · [기기 3대 시연](docs/DEMO.md) · [배포](docs/DEPLOYMENT.md) · [실행 검증 기록](docs/VALIDATION.md)
+[아키텍처](docs/ARCHITECTURE.md) · [기기 3대 시연](docs/DEMO.md) · [배포](docs/DEPLOYMENT.md) · [실서비스 운영 구성](docs/PRODUCTION.md) · [실행 검증 기록](docs/VALIDATION.md)
 
 TabCloud 자체 소스는 MIT License입니다. 의존하는 FFmpeg 실행 파일에는 해당 빌드의 라이선스가 적용됩니다. 요구사항 원문은 `TabCloud_Documents/`에 보존했습니다.

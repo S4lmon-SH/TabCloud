@@ -1,11 +1,32 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { IncomingMessage } from 'node:http';
+import type { Duplex } from 'node:stream';
 import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import { gzip, gunzip } from 'node:zlib';
+import { WebSocketServer, type WebSocket } from 'ws';
 import { VIDEO_LIMITS, DEFAULT_VIDEO_OUTPUT, videoProcessingSettingsSchema, videoOutputSettingsSchema } from '@tabcloud/shared';
-import { VideoCoordinator, VideoError, type VideoAuth, type Attempt, type UploadReservation, type SourceUpload } from './video-coordinator.js';
+import { VideoCoordinator, VideoError, type VideoAuth, type Attempt, type UploadReservation, type SourceUpload, type VideoEvents } from './video-coordinator.js';
 import { VideoFiles, VideoFileError } from './video-files.js';
 import type { ServerConfig } from './config.js';
+import type { Persistence } from './storage/index.js';
+
+/** `/api/video/rooms/<roomId>/events`: a WebSocket that tells participants when their room changed. */
+const EVENTS_PATH = /^\/api\/video\/rooms\/([A-Za-z0-9._-]{1,64})\/events$/;
+const AUTH_TIMEOUT_MS = 5_000;
+const NOTIFY_DELAY_MS = 100;
+
+export interface VideoRegistration {
+  coordinator: VideoCoordinator;
+  /** Returns false when the upgrade request is not for a video room. */
+  upgrade(request: IncomingMessage, socket: Duplex, head: Buffer): boolean;
+  socketCount(): number;
+}
+export interface VideoOptions {
+  persistence?: Persistence;
+  routingPrefix?: string;
+  events?: VideoEvents;
+}
 
 const compress = promisify(gzip);
 const decompress = promisify(gunzip);
@@ -22,8 +43,30 @@ function attempt(input: Record<string, unknown>): Attempt {
   return { jobId: string(input.jobId), taskId: string(input.taskId), attemptId: string(input.attemptId) };
 }
 
-export async function registerVideo(app: FastifyInstance, config: ServerConfig, now: () => number, allowedOrigin: (origin: string | undefined, host: string | undefined) => boolean): Promise<VideoCoordinator> {
-  const coordinator = new VideoCoordinator(await VideoFiles.create(), config, now);
+export async function registerVideo(app: FastifyInstance, config: ServerConfig, now: () => number, allowedOrigin: (origin: string | undefined, host: string | undefined) => boolean,
+  options: VideoOptions = {}): Promise<VideoRegistration> {
+  const subscribers = new Map<string, Set<WebSocket>>();
+  const pendingNotifications = new Map<string, ReturnType<typeof setTimeout>>();
+  const notify = (roomId: string) => {
+    if (!subscribers.has(roomId) || pendingNotifications.has(roomId)) return;
+    // Bursts of changes (a frame accepted, the next one assigned) become one message.
+    const timer = setTimeout(() => {
+      pendingNotifications.delete(roomId);
+      for (const socket of subscribers.get(roomId) ?? []) if (socket.readyState === socket.OPEN) socket.send('{"type":"changed"}');
+    }, NOTIFY_DELAY_MS);
+    timer.unref();
+    pendingNotifications.set(roomId, timer);
+  };
+  const coordinator = new VideoCoordinator(await VideoFiles.create(), config, now, {
+    persistence: options.persistence, routingPrefix: options.routingPrefix,
+    events: {
+      ...options.events,
+      roomChanged: (roomId) => { notify(roomId); options.events?.roomChanged?.(roomId); },
+      error: (error, context) => { app.log.error({ err: error, context }, 'video error'); options.events?.error?.(error, context); },
+    },
+  });
+  const restored = await coordinator.restore();
+  if (restored) app.log.info({ rooms: restored }, 'restored video rooms');
   const auths = new WeakMap<FastifyRequest, VideoAuth>();
   const uploads = new WeakMap<FastifyRequest, UploadReservation>();
   const sources = new WeakMap<FastifyRequest, SourceUpload>();
@@ -180,15 +223,66 @@ export async function registerVideo(app: FastifyInstance, config: ServerConfig, 
     });
     api.get('/:roomId/video/:jobId.mp4', async (request, reply) => {
       const params = request.params as Record<string, string>;
-      return reply.type('video/mp4').header('Content-Disposition', 'inline; filename="tabcloud-video.mp4"').send(coordinator.video(authenticated(request), params.jobId!));
+      return reply.type('video/mp4').header('Content-Disposition', 'inline; filename="tabcloud-video.mp4"').send(await coordinator.video(authenticated(request), params.jobId!));
     });
   }, { prefix: '/api/video/rooms' });
+
+  // ------------------------------------------------------------ change notifications
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 1024, perMessageDeflate: false });
+  const unsubscribe = (roomId: string, socket: WebSocket) => {
+    const set = subscribers.get(roomId);
+    if (!set) return;
+    set.delete(socket);
+    if (!set.size) subscribers.delete(roomId);
+  };
+  const attach = (socket: WebSocket, roomId: string) => {
+    let authenticated: string | null = null;
+    const authTimer = setTimeout(() => socket.close(4401, 'auth timeout'), AUTH_TIMEOUT_MS);
+    socket.on('message', (data, binary) => {
+      let message: { type?: unknown; token?: unknown };
+      try { message = binary ? {} : JSON.parse(data.toString()) as typeof message; } catch { socket.close(4400, 'invalid message'); return; }
+      try {
+        if (message.type === 'auth' && !authenticated && typeof message.token === 'string') {
+          // Same credential and presence rules as the HTTP API.
+          coordinator.auth(roomId, `Bearer ${message.token}`);
+          authenticated = message.token; clearTimeout(authTimer);
+          let set = subscribers.get(roomId);
+          if (!set) { set = new Set(); subscribers.set(roomId, set); }
+          set.add(socket);
+          socket.send('{"type":"ready"}');
+        } else if (message.type === 'ping' && authenticated) {
+          // A ping also counts as a heartbeat, so clients can poll less often.
+          coordinator.auth(roomId, `Bearer ${authenticated}`);
+          socket.send('{"type":"pong"}');
+        } else socket.close(4400, 'unexpected message');
+      } catch (error) {
+        socket.close(error instanceof VideoError && error.statusCode === 404 ? 4404 : 4401, 'unauthorized');
+      }
+    });
+    socket.on('close', () => { clearTimeout(authTimer); unsubscribe(roomId, socket); });
+    socket.on('error', () => socket.terminate());
+  };
+  const upgrade = (request: IncomingMessage, socket: Duplex, head: Buffer): boolean => {
+    const match = request.url?.split('?')[0]?.match(EVENTS_PATH);
+    if (!match) return false;
+    const reject = (status: string) => { socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); };
+    if (!allowedOrigin(request.headers.origin, request.headers.host)) { reject('403 Forbidden'); return true; }
+    if (wss.clients.size >= config.maxConnections) { reject('503 Service Unavailable'); return true; }
+    wss.handleUpgrade(request, socket, head, (websocket) => attach(websocket, match[1]!));
+    return true;
+  };
 
   const timer = setInterval(() => {
     coordinator.sweep();
     for (const [key, rate] of rates) if (now() - rate.at >= 1000) rates.delete(key);
   }, config.sweepIntervalMs);
   timer.unref();
-  app.addHook('preClose', async () => { clearInterval(timer); await coordinator.close(); });
-  return coordinator;
+  app.addHook('preClose', async () => {
+    clearInterval(timer);
+    for (const pending of pendingNotifications.values()) clearTimeout(pending);
+    for (const client of wss.clients) client.close(1001, 'server shutting down');
+    await coordinator.close();
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+  });
+  return { coordinator, upgrade, socketCount: () => wss.clients.size };
 }
