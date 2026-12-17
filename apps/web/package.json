@@ -12,12 +12,12 @@
     "@tabcloud/compute": "workspace:*",
     "@tabcloud/shared": "workspace:*",
     "qrcode": "^1.5.4",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@types/qrcode": "^1.5.5",
-    "@types/react": "^19.0.0",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.7.0",
     "typescript": "^5.7.3",
